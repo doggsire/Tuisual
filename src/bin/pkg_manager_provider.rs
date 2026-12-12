@@ -1,4 +1,4 @@
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::env;
 use std::fs;
@@ -26,6 +26,12 @@ const FLATPAK_INSTALLED_CACHE_KEY: &str = "flatpak_installed";
 const PACMAN_REPO_CACHE_TTL_SECS: u64 = 300;
 const FLATPAK_REMOTE_CACHE_TTL_SECS: u64 = 300;
 const INSTALLED_CACHE_TTL_SECS: u64 = 300;
+const AUR_SEARCH_CACHE_TTL_SECS: u64 = 300;
+// The AUR RPC rejects queries shorter than two characters.
+const AUR_MIN_QUERY_LEN: usize = 2;
+// Keep the list readable; the most popular matches are kept.
+const AUR_MAX_RESULTS: usize = 200;
+const AUR_RPC_SEARCH_URL: &str = "https://aur.archlinux.org/rpc/v5/search/";
 
 #[derive(Debug, Serialize, Clone)]
 struct InfoField {
@@ -87,6 +93,27 @@ struct AvailableItem {
     install_command: String,
     uninstall_command: String,
     detail: String,
+}
+
+// One package record from the AUR RPC `search` response. Only the fields we show are read.
+#[derive(Debug, Deserialize)]
+struct AurRpcPackage {
+    #[serde(rename = "Name")]
+    name: String,
+    #[serde(rename = "Description", default)]
+    description: Option<String>,
+    #[serde(rename = "Version", default)]
+    version: Option<String>,
+    #[serde(rename = "Popularity", default)]
+    popularity: f64,
+}
+
+#[derive(Debug, Deserialize)]
+struct AurRpcResponse {
+    #[serde(rename = "type", default)]
+    response_type: String,
+    #[serde(default)]
+    results: Vec<AurRpcPackage>,
 }
 
 fn is_false(v: &bool) -> bool {
@@ -429,7 +456,31 @@ fn pacman_repo_items(installed: &HashSet<String>, query: Option<&str>) -> Vec<Av
     result
 }
 
-fn aur_installed_items(aur_names: &[String], query: Option<&str>) -> Vec<AvailableItem> {
+// Pick the AUR helper used for install/uninstall commands: paru first, then yay.
+// Falls back to paru so the command text is still meaningful if neither is found.
+fn aur_helper() -> &'static str {
+    let path = env::var_os("PATH").unwrap_or_default();
+    for helper in ["paru", "yay"] {
+        if env::split_paths(&path).any(|dir| dir.join(helper).is_file()) {
+            return helper;
+        }
+    }
+    "paru"
+}
+
+fn aur_item(name: &str, installed: bool, helper: &str, detail: String) -> AvailableItem {
+    AvailableItem {
+        key: format!("aur:{}", name),
+        title: name.to_string(),
+        source: "aur".to_string(),
+        installed,
+        install_command: format!("{} -S --needed {}", helper, shell_quote(name)),
+        uninstall_command: format!("{} -R --noconfirm {}", helper, shell_quote(name)),
+        detail,
+    }
+}
+
+fn aur_installed_items(aur_names: &[String], query: Option<&str>, helper: &str) -> Vec<AvailableItem> {
     let mut result = Vec::new();
 
     for name in aur_names {
@@ -438,20 +489,91 @@ fn aur_installed_items(aur_names: &[String], query: Option<&str>) -> Vec<Availab
             continue;
         }
 
-        let key = format!("aur:{}", name);
-        let install_command = format!("paru -S --needed {}", shell_quote(name));
-        let uninstall_command = format!("paru -R --noconfirm {}", shell_quote(name));
-        result.push(AvailableItem {
-            key,
-            title: name.clone(),
-            source: "aur".to_string(),
-            installed: true,
-            install_command,
-            uninstall_command,
-            detail: "Installed from the AUR via paru".to_string(),
-        });
+        result.push(aur_item(
+            name,
+            true,
+            helper,
+            format!("Installed from the AUR via {}", helper),
+        ));
     }
     result
+}
+
+// Percent-encode a query for use as one URL path segment.
+fn url_encode(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(byte as char);
+        } else {
+            out.push_str(&format!("%{:02X}", byte));
+        }
+    }
+    out
+}
+
+// Turn a raw AUR RPC response into package records, most popular first.
+fn parse_aur_search_response(body: &str) -> Vec<AurRpcPackage> {
+    let Ok(response) = serde_json::from_str::<AurRpcResponse>(body) else {
+        return Vec::new();
+    };
+    // The RPC reports problems such as "Too many package results." with type "error".
+    if response.response_type != "search" {
+        return Vec::new();
+    }
+    let mut results = response.results;
+    results.sort_by(|a, b| b.popularity.total_cmp(&a.popularity));
+    results.truncate(AUR_MAX_RESULTS);
+    results
+}
+
+// Search the AUR for packages whose name or description contains the query.
+// Uses the official AUR RPC through curl, so no AUR helper is needed just to search.
+// Only runs when the user has typed a query; the full AUR is far too large to list.
+fn aur_search_items(
+    installed: &HashSet<String>,
+    query: Option<&str>,
+    helper: &str,
+) -> Vec<AvailableItem> {
+    let Some(query) = query else {
+        return Vec::new();
+    };
+    if query.chars().count() < AUR_MIN_QUERY_LEN {
+        return Vec::new();
+    }
+
+    let url = format!("{}{}?by=name-desc", AUR_RPC_SEARCH_URL, url_encode(query));
+    let cache_key = format!("aur_search_{}", url_encode(query).replace('%', "_"));
+    // The RPC answers on a single line, so the line cache stores it unchanged.
+    // Failed requests (offline, timeout) print nothing and are not cached, so the
+    // next keystroke retries instead of remembering an empty result.
+    let ttl = read_ttl_env("TUISUAL_AUR_SEARCH_CACHE_TTL_SECS", AUR_SEARCH_CACHE_TTL_SECS);
+    let lines = match read_cached_lines(&cache_key, ttl) {
+        Some(lines) => lines,
+        None => {
+            let lines = run_lines("curl", &["-fsSL", "--max-time", "8", &url]);
+            if !lines.is_empty() {
+                write_cached_lines(&cache_key, &lines);
+            }
+            lines
+        }
+    };
+    let body = lines.join("\n");
+
+    parse_aur_search_response(&body)
+        .into_iter()
+        .map(|pkg| {
+            let mut detail = pkg
+                .description
+                .filter(|text| !text.trim().is_empty())
+                .unwrap_or_else(|| "AUR package".to_string());
+            if let Some(version) = pkg.version.filter(|v| !v.is_empty()) {
+                detail = format!("{} ({})", detail, version);
+            }
+            let installed_here = installed.contains(&pkg.name);
+            aur_item(&pkg.name, installed_here, helper, detail)
+        })
+        .collect()
 }
 
 // Build the list of available flatpak apps from configured remotes.
@@ -556,6 +678,9 @@ fn build_available_items() -> Vec<ProviderItem> {
     let flatpak_installed_for_thread = installed_flatpak.clone();
     let pacman_query = query.clone();
     let flatpak_query = query.clone();
+    let aur_query = query.clone();
+    let helper = aur_helper();
+    let aur_installed_set: HashSet<String> = aur_names.iter().cloned().collect();
 
     // Pacman and Flatpak are independent external commands, so run them concurrently.
     let pacman_repo_handle = thread::spawn(move || {
@@ -570,9 +695,16 @@ fn build_available_items() -> Vec<ProviderItem> {
         (items, started.elapsed().as_millis())
     });
 
-    // AUR items use the already-loaded local AUR names and can be built on this thread.
+    // Searching the AUR is a network request, so it runs alongside the other sources.
+    let aur_search_handle = thread::spawn(move || {
+        let started = Instant::now();
+        let items = aur_search_items(&aur_installed_set, aur_query.as_deref(), helper);
+        (items, started.elapsed().as_millis())
+    });
+
+    // Installed AUR items use the already-loaded local AUR names and can be built on this thread.
     let aur_items_started = Instant::now();
-    let aur_items = aur_installed_items(&aur_names, query.as_deref());
+    let aur_items = aur_installed_items(&aur_names, query.as_deref(), helper);
     let aur_items_elapsed_ms = aur_items_started.elapsed().as_millis();
 
     // Join both workers before merging. A worker panic becomes an empty result via the default tuple.
@@ -580,6 +712,9 @@ fn build_available_items() -> Vec<ProviderItem> {
 
     let (flatpak_items_result, flatpak_elapsed_ms) =
         flatpak_items_handle.join().unwrap_or_default();
+
+    let (aur_search_result, aur_search_elapsed_ms) =
+        aur_search_handle.join().unwrap_or_default();
 
     // Key by source-qualified ID so similarly named packages from different ecosystems coexist.
     let mut map: HashMap<String, AvailableItem> = HashMap::new();
@@ -604,6 +739,19 @@ fn build_available_items() -> Vec<ProviderItem> {
             "[provider-timing] step=aur_installed_items map_size={} elapsed_ms={}",
             map.len(),
             aur_items_elapsed_ms
+        );
+    }
+
+    // Search results replace the bare installed entries of the same package, since they
+    // carry the description and version; installed state is already set on them.
+    for item in aur_search_result {
+        map.insert(item.key.clone(), item);
+    }
+    if timing {
+        eprintln!(
+            "[provider-timing] step=aur_search_items map_size={} elapsed_ms={}",
+            map.len(),
+            aur_search_elapsed_ms
         );
     }
 
@@ -712,5 +860,35 @@ fn main() {
             println!("[]");
             std::process::exit(1);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn url_encode_escapes_reserved_characters() {
+        assert_eq!(url_encode("visual-studio code"), "visual-studio%20code");
+        assert_eq!(url_encode("c++"), "c%2B%2B");
+    }
+
+    #[test]
+    fn parses_aur_search_results_by_popularity() {
+        let body = r#"{"resultcount":2,"results":[
+            {"Name":"low","Description":"Low","Version":"1-1","Popularity":0.1},
+            {"Name":"high","Description":null,"Version":"2-1","Popularity":5.0}
+        ],"type":"search","version":5}"#;
+        let results = parse_aur_search_response(body);
+        assert_eq!(results.len(), 2);
+        assert_eq!(results[0].name, "high");
+        assert!(results[0].description.is_none());
+        assert_eq!(results[1].name, "low");
+    }
+
+    #[test]
+    fn aur_error_response_yields_no_results() {
+        let body = r#"{"error":"Too many package results.","resultcount":0,"results":[],"type":"error","version":5}"#;
+        assert!(parse_aur_search_response(body).is_empty());
     }
 }

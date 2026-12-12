@@ -75,10 +75,22 @@ fn main() {
     // than one desktop file.
     let mut items = Vec::new();
     let mut seen_ids = HashSet::new();
+    // Desktop IDs already claimed by a higher-priority data directory. Per the XDG spec,
+    // the first file with a given ID wins, even when that file hides the app.
+    let mut seen_desktop_ids = HashSet::new();
 
     // Walk every .desktop file the system has and convert it into a Tuisual item.
     // Each file is like a tiny app description sheet for Linux desktops.
     for desktop_file in collect_desktop_files() {
+        let desktop_id = desktop_file
+            .file_stem()
+            .and_then(|value| value.to_str())
+            .unwrap_or("")
+            .to_string();
+        if !desktop_id.is_empty() && !seen_desktop_ids.insert(desktop_id) {
+            continue;
+        }
+
         // Readable files are candidates; unreadable files are skipped independently.
         let Ok(content) = fs::read_to_string(&desktop_file) else {
             continue;
@@ -201,49 +213,94 @@ fn main() {
     }
 }
 
-// Search the common Linux app directories and collect every .desktop file.
-// These files are usually where installed application launchers live.
+// Search every XDG data directory (plus Flatpak's export directories) and collect every
+// .desktop file. These files are where installed application launchers live.
 //
-// This is like asking: "Where does Linux keep its application launchers?" and then walking every
-// folder that might contain them. We do not just read one directory; we walk nested folders too,
-// because some desktop files are stored in subfolders under the main app directories.
+// Directories are returned in priority order: the user's own data directory first, then
+// $XDG_DATA_DIRS, then the Flatpak export directories as a fallback for sessions where
+// $XDG_DATA_DIRS was not set up by the Flatpak profile script (for example when Tuisual
+// is started from a keybinding or a bare compositor session).
 fn collect_desktop_files() -> Vec<PathBuf> {
-    // Start with system-wide locations and add the user's local application directory.
-    let mut roots = vec![
-        PathBuf::from("/usr/share/applications"),
-        PathBuf::from("/usr/local/share/applications"),
-    ];
+    let mut files = Vec::new();
+    for root in application_dirs() {
+        // Walk each root fully before the next so the caller sees files in priority order.
+        let mut root_files = Vec::new();
+        let mut stack = vec![root];
+        while let Some(path) = stack.pop() {
+            // An unreadable directory is skipped while other directories continue scanning.
+            let Ok(entries) = fs::read_dir(path) else {
+                continue;
+            };
 
-    if let Some(home) = env::var_os("HOME") {
-        roots.push(PathBuf::from(home).join(".local/share/applications"));
+            for entry in entries.flatten() {
+                // `is_dir`/`extension` follow symlinks, which Flatpak exports rely on.
+                let child = entry.path();
+                if child.is_dir() {
+                    stack.push(child);
+                    continue;
+                }
+
+                // Only files ending in `.desktop` describe launchable desktop entries.
+                if child.extension().and_then(|ext| ext.to_str()) == Some("desktop") {
+                    root_files.push(child);
+                }
+            }
+        }
+        // Sort within a root so duplicate-name suffixes are stable between runs.
+        root_files.sort();
+        files.extend(root_files);
     }
 
-    // Use a stack so nested directories can be visited without recursive function calls.
-    let mut files = Vec::new();
-    let mut stack: Vec<PathBuf> = roots.into_iter().filter(|path| path.exists()).collect();
+    files
+}
 
-    while let Some(path) = stack.pop() {
-        // An unreadable directory is skipped while other directories continue scanning.
-        let Ok(entries) = fs::read_dir(path) else {
-            continue;
-        };
+// Build the ordered, de-duplicated list of `applications` directories to scan.
+fn application_dirs() -> Vec<PathBuf> {
+    let home = env::var_os("HOME").map(PathBuf::from);
+    let mut data_dirs: Vec<PathBuf> = Vec::new();
 
-        for entry in entries.flatten() {
-            let child = entry.path();
-            if child.is_dir() {
-                // Save directories for later traversal.
-                stack.push(child);
-                continue;
-            }
-
-            // Only files ending in `.desktop` describe launchable desktop entries.
-            if child.extension().and_then(|ext| ext.to_str()) == Some("desktop") {
-                files.push(child);
+    // $XDG_DATA_HOME, defaulting to ~/.local/share.
+    match env::var_os("XDG_DATA_HOME").filter(|value| !value.is_empty()) {
+        Some(dir) => data_dirs.push(PathBuf::from(dir)),
+        None => {
+            if let Some(home) = &home {
+                data_dirs.push(home.join(".local/share"));
             }
         }
     }
 
-    files
+    // $XDG_DATA_DIRS, defaulting to /usr/local/share:/usr/share.
+    let system_dirs = env::var("XDG_DATA_DIRS")
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or_else(|| "/usr/local/share:/usr/share".to_string());
+    data_dirs.extend(
+        system_dirs
+            .split(':')
+            .filter(|part| !part.trim().is_empty())
+            .map(PathBuf::from),
+    );
+
+    // Always include the standard locations and the Flatpak exports, even if the
+    // environment above left them out.
+    data_dirs.push(PathBuf::from("/usr/local/share"));
+    data_dirs.push(PathBuf::from("/usr/share"));
+    if let Some(home) = &home {
+        data_dirs.push(home.join(".local/share/flatpak/exports/share"));
+    }
+    data_dirs.push(PathBuf::from("/var/lib/flatpak/exports/share"));
+
+    let mut seen = HashSet::new();
+    data_dirs
+        .into_iter()
+        .map(|dir| dir.join("applications"))
+        .filter(|dir| dir.is_dir())
+        .filter(|dir| {
+            // Compare canonical paths so `/usr/share/` and `/usr/share` count once.
+            let key = fs::canonicalize(dir).unwrap_or_else(|_| dir.clone());
+            seen.insert(key)
+        })
+        .collect()
 }
 
 // Read a single .desktop file and pull out the fields we need.
@@ -492,7 +549,13 @@ fn sanitize_exec(raw: &str) -> String {
     }
 
     // Collapse repeated whitespace so the generated command has predictable spacing.
-    result.split_whitespace().collect::<Vec<_>>().join(" ")
+    // Also drop Flatpak's file-forwarding markers (`@@`, `@@u`, `@@f`), which only
+    // surround the `%u`/`%f` placeholders removed above and mean nothing to a shell.
+    result
+        .split_whitespace()
+        .filter(|token| !token.starts_with("@@"))
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 // Turn a title into a safe ID. We keep only letters and numbers and replace spaces
@@ -539,3 +602,34 @@ fn detached_launch_command(exec: &str) -> String {
     format!("setsid -f nohup {} </dev/null >/dev/null 2>&1", exec)
 }
 
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sanitize_exec_strips_flatpak_forwarding_markers() {
+        let raw = "/usr/bin/flatpak run --branch=stable --arch=x86_64 --command=firefox --file-forwarding org.mozilla.firefox @@u %u @@";
+        assert_eq!(
+            sanitize_exec(raw),
+            "/usr/bin/flatpak run --branch=stable --arch=x86_64 --command=firefox --file-forwarding org.mozilla.firefox"
+        );
+    }
+
+    #[test]
+    fn sanitize_exec_keeps_literal_percent() {
+        assert_eq!(sanitize_exec("printf 100%% %f"), "printf 100%");
+    }
+
+    #[test]
+    fn parses_flatpak_desktop_entry() {
+        let content = "[Desktop Entry]\nName=Firefox\nExec=/usr/bin/flatpak run org.mozilla.firefox @@u %u @@\nType=Application\n";
+        let entry = parse_desktop_entry(
+            content,
+            PathBuf::from("/var/lib/flatpak/exports/share/applications/org.mozilla.firefox.desktop"),
+        )
+        .expect("flatpak entry should parse");
+        assert_eq!(entry.desktop_id, "org.mozilla.firefox");
+        assert_eq!(entry.exec, "/usr/bin/flatpak run org.mozilla.firefox");
+    }
+}
